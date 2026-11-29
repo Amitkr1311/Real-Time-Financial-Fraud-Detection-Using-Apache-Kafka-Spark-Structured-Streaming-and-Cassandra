@@ -9,12 +9,12 @@ services:
       CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: "broker,controller"
-      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
-      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://localhost:9092"
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_LISTENERS: "INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka:29092,EXTERNAL://localhost:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT"
       KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
       KAFKA_CONTROLLER_QUORUM_VOTERS: "1@localhost:9093"
-      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "INTERNAL"
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
@@ -34,6 +34,42 @@ services:
       timeout: 10s
       retries: 12
       start_period: 20s
+
+  spark:
+    profiles: ["spark"]
+    image: bda-project-spark:4.1.3-xgboost-3.2.0
+    build:
+      context: .
+      dockerfile: spark/Dockerfile
+    depends_on:
+      kafka:
+        condition: service_healthy
+    working_dir: /opt/project
+    entrypoint: ["/opt/spark/bin/spark-submit"]
+    command:
+      - "--master"
+      - "local[*]"
+      - "--conf"
+      - "spark.jars.ivy=/tmp/ivy"
+      - "--packages"
+      - "org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.3"
+      - "/opt/project/spark/streaming_app.py"
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      KAFKA_TOPIC: "financial-transactions"
+      SPARK_STARTING_OFFSETS: "${SPARK_STARTING_OFFSETS:-latest}"
+      CHECKPOINT_LOCATION: "/opt/project/checkpoints/financial-transactions"
+      MODEL_METADATA_PATH: "/opt/project/model_metadata.json"
+      MODEL_PATH: "/opt/project/xgboost_fraud_model.json"
+      PYTHONPATH: "/opt/project"
+    volumes:
+      - ./spark:/opt/project/spark:ro
+      - ./config:/opt/project/config:ro
+      - ./simulator:/opt/project/simulator:ro
+      - ./tests:/opt/project/tests:ro
+      - ./model_metadata.json:/opt/project/model_metadata.json:ro
+      - ./xgboost_fraud_model.json:/opt/project/xgboost_fraud_model.json:ro
+      - ./checkpoints:/opt/project/checkpoints
 
 volumes:
   kafka_data:

@@ -7,6 +7,9 @@ __pycache__/
 .ruff_cache/
 .coverage
 htmlcov/
+checkpoints/
+spark-warehouse/
+metastore_db/
 
 # Virtual environments
 .venv/

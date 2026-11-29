@@ -1,16 +1,18 @@
-# PaySim transaction replay to Kafka
+# PaySim real-time fraud detection pipeline
 
-This Phase 2 project replays the supplied synthetic PaySim CSV into a local
-Apache Kafka topic. It provides transaction simulation, JSON event validation,
-a Kafka producer, a verification consumer, and unit/integration tests. It does
-not load or change the saved XGBoost model.
+This project replays the supplied synthetic PaySim CSV into Kafka and consumes
+it with Apache Spark Structured Streaming. The current pipeline validates and
+cleans transaction events, creates the Model B features, and scores them with
+the existing XGBoost model. It does not retrain or modify that model.
 
 ## Architecture
 
 ```text
-paysim.csv -> Python simulator -> Kafka producer -> Kafka broker
-                                              -> financial-transactions
-                                                    -> verification consumer
+paysim.csv -> Python simulator -> Kafka -> financial-transactions
+                                            -> Spark Structured Streaming
+                                            -> validation and Model B features
+                                            -> XGBoost fraud probability/class
+                                            -> prediction console output
 ```
 
 - **Broker**: the Kafka server that accepts and stores events.
@@ -92,6 +94,7 @@ python -m kafka.topic_manager
 ```
 
 The broker advertises `localhost:9092` for Python programs running on the host.
+It also advertises `kafka:29092` for the Spark container on the Compose network.
 The topic manager can override the default with `--bootstrap-servers` and
 `--partitions`.
 
@@ -164,11 +167,211 @@ Remove-Item Env:RUN_KAFKA_INTEGRATION
 The integration test publishes unique sample IDs and verifies delivery
 acknowledgements, JSON decoding, and received IDs.
 
+## Phase 3: Spark Structured Streaming
+
+### Versions and execution mode
+
+The Spark service builds a small custom image based on `apache/spark:4.1.3`.
+The base image contains Java 21.0.11, Scala 2.13.17, and Python 3.10.12. The
+development host has Python 3.14.2 but no Java installation, so the documented
+path runs Spark in a container rather than requiring a host JDK. Spark 4.1.3
+supports Java 17/21 and Python 3.10+. The Kafka connector is
+`org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.3`, matching Spark 4.1.3 and
+its Scala 2.13 build. The saved model JSON reports XGBoost version 3.4.1.
+The Spark image uses XGBoost 3.2.0, which supports the image's Python 3.10;
+model loading and probability parity are verified against the standalone
+inference path. The model's early-stopping iteration is read from the saved
+model and checked against metadata. The Windows host cannot import this
+PySpark build because its Python runtime lacks `socketserver.UnixStreamServer`,
+so run Spark through Compose rather than directly on the host.
+Compose passes the connector coordinate to `spark-submit --packages`; Spark
+downloads it on the first run into a writable temporary Ivy cache.
+
+The Phase 4 runtime uses Spark 4.1.3 rather than the Spark 4.1.0 runtime used
+for the original Phase 3 verification. The live inference run exposed a Kafka
+source progress-reporting `NullPointerException` in the earlier runtime; the
+upstream fix is included in Spark 4.1.3.
+
+Spark runs with `local[*]`: Spark tasks use available CPU cores on this one
+machine. This is useful for learning and measuring a laptop pipeline, but it
+does not demonstrate a multi-node Spark cluster or distributed fault
+tolerance.
+
+### Data format and processing
+
+The Spark schema follows the producer's actual nested event format, rather
+than the flattened example in the project brief:
+
+```json
+{
+  "transaction_id": "paysim-0000002",
+  "prediction": {
+    "step": 1,
+    "type": "PAYMENT",
+    "amount": 1864.28,
+    "oldBalanceOrig": 21249.0,
+    "oldBalanceDest": 0.0
+  }
+}
+```
+
+Kafka key/value bytes are cast to strings. `from_json` uses an explicit schema
+and keeps Kafka topic, partition, offset, timestamp, and key alongside the
+event. Malformed JSON and incomplete/invalid records are counted and shown with their
+reason. Valid transactions are scored and printed as prediction records. The
+`foreachBatch` reporter handles valid predictions and invalid-record counts
+from one Kafka source query. Console output is a demonstration sink, not
+durable storage.
+
+The feature contract is loaded from `model_metadata.json`. Numeric columns
+and one-hot columns are emitted in its exact `feature_order`. The model
+training notebook casts all nine features to `float32`; inference makes the
+same conversion before constructing XGBoost's `DMatrix`. An unknown category
+maps to an all-zero one-hot vector in preprocessing, though event validation
+rejects unrecognized transaction types before scoring.
+
+## Phase 4: XGBoost streaming inference
+
+The Spark driver validates and loads the native JSON model before starting the
+query. Each Python worker caches one native XGBoost `Booster` and scores
+bounded batches (up to 256 records) from its assigned partition. The
+application does not collect the streaming batch to the driver and does not
+deserialize the model for every transaction.
+
+`model_metadata.json` supplies the exact feature names/order, threshold
+(`0.982893168926239`), risk labels, and early-stopping iteration. The notebook's
+standalone `XGBClassifier.predict_proba` uses the saved best iteration after
+early stopping, so the worker uses the same range `0..best_iteration` rather
+than every tree stored in the model. The nine feature values alone enter the
+model. `isFraud`, `isFlaggedFraud`, identifiers, and post-transaction balances
+are excluded; an optional `evaluation.isFraud` field is not read by the
+inference projection.
+
+Each scored record includes its transaction ID, display fields, fraud
+probability, threshold-based class, `high`/`low` risk category,
+`decision_threshold`, processing timestamp, and measured model inference time.
+Invalid input records are reported separately. A model or scoring exception
+is logged with the affected transaction IDs and fails the current Spark
+micro-batch; it is not replaced with a fabricated probability. Since the sink
+is the console, this phase does not provide a durable dead-letter store.
+
+The output class is `1` when the probability is greater than or equal to the
+saved threshold and `0` otherwise. The `high`/`low` labels are threshold-based
+operational categories, not separate calibrated probability bands.
+
+## Phase 4 verification results
+
+The final Spark 4.1.3 live demonstration scored five Kafka events: 2 normal,
+3 fraud, and 0 invalid. The producer received five delivery acknowledgements
+with no failures. The model probability matched standalone inference for the
+same transaction (`0.228253096`). A detailed report, including runtime versions,
+test status, performance measurements, and limitations, is in
+[inference_verification_report.md](./inference_verification_report.md).
+
+The five-event demo is not a production benchmark. No controlled 100, 500, or
+1,000 transactions/second trials were performed. The checkpoint restart check also passed: a resumed query using the same
+checkpoint scored one newly published event and did not replay the earlier
+five-event batch.
+
+### Start Spark
+
+The Kafka Compose configuration has separate listeners for host programs and
+other Compose services. Applying the updated Compose file may recreate the
+Kafka container; its named `kafka_data` volume is retained. Start Kafka and
+ensure the topic exists:
+
+```powershell
+docker compose up -d kafka
+python -m kafka.topic_manager
+```
+
+For the first run, leave `SPARK_STARTING_OFFSETS` unset to start at `latest`.
+Set it to `earliest` before starting a fresh checkpoint if you want to process
+the topic's existing backlog:
+
+```powershell
+$env:SPARK_STARTING_OFFSETS = "earliest"
+```
+
+Start the continuous Spark query:
+
+```powershell
+docker compose --profile spark up -d --build spark
+docker compose logs -f spark
+```
+
+The query defaults to the latest offsets on its first start and a one-second
+micro-batch trigger. Start the Python simulator in another terminal to produce
+new events:
+
+```powershell
+python -m simulator.transaction_simulator --dataset .\paysim.csv --transactions-per-second 100 --max-transactions 1000
+```
+
+Stop it with `docker compose stop spark`; restart it with
+`docker compose --profile spark up -d spark`.
+When running `docker compose --profile spark up spark` in the foreground,
+Ctrl+C stops the Spark service.
+
+To run Spark's focused schema/feature tests in local mode:
+
+```powershell
+docker compose --profile spark run --rm -e RUN_SPARK_TESTS=1 spark --master "local[2]" /opt/project/tests/test_spark_streaming.py
+```
+
+Run the host-side model contract, inference parity, cache, threshold, and
+evaluation-label isolation tests with:
+
+```powershell
+python -m pytest -q tests\test_xgboost_inference.py
+```
+
+For a bounded ingestion demonstration, run the app with a time limit and a
+fresh checkpoint path:
+
+```powershell
+docker compose --profile spark run --rm spark --master "local[2]" --conf spark.jars.ivy=/tmp/ivy --packages org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.3 /opt/project/spark/streaming_app.py --starting-offsets earliest --run-for-seconds 30 --checkpoint-dir /opt/project/checkpoints/phase3-smoke
+```
+
+The app's default checkpoint is `checkpoints/financial-transactions/`, which
+is ignored by Git. A checkpoint records query progress and Kafka offsets so a
+restart with the same checkpoint can continue from its committed progress.
+Keep that path stable when resuming the same query. Changing query structure,
+source, or schema may make an old checkpoint incompatible; use a new checkpoint
+directory for an intentional reset. `startingOffsets` applies only to a new
+checkpoint, not to an existing query's stored offsets.
+
+The Structured Streaming API represents the stream as a DataFrame and
+incrementally executes relational operations in micro-batches. The older
+Spark Streaming API uses DStreams/RDDs and is not used here. The query uses
+append output mode because each Kafka event is an independent new row.
+
+Spark progress logs include input and processed rows/second, trigger duration,
+and Kafka start/end offsets. Per-batch summaries include accepted/invalid
+counts, processing duration, accepted rows/second, and approximate processing
+latency (time from Kafka's record timestamp to the batch processing time).
+These measurements are local and are not end-to-end fraud detection latency.
+
+Kafka source offsets are tracked in Spark's checkpoint, not committed through
+the Kafka consumer group API. Replaying a failed/uncommitted batch can cause
+repeated console output; the console sink is not transactional. The current
+phase does not deduplicate records. `transaction_id` is available for a future
+idempotent sink/deduplication strategy.
+
 ## Troubleshooting
 
 - **Broker connection refused**: check `docker compose ps` and
   `docker compose logs kafka`; start Docker Desktop and run `docker compose up -d`.
 - **Topic missing**: run `python -m kafka.topic_manager`.
+- **Spark reports missing Kafka data source**: start it with the Compose
+  service, which supplies the matching Kafka connector package. The first
+  startup needs access to Maven Central to download the connector.
+- **Spark reports missing model or XGBoost**: rebuild the custom service image
+  with `docker compose --profile spark build spark`; confirm the root-level
+  model and metadata artifacts exist and are mounted read-only.
+- **A scoring batch fails**: inspect Spark logs for the transaction IDs and
+  XGBoost exception. The failed batch is not converted into normal predictions;
+  fix the cause before restarting with the same checkpoint.
 - **Wrong broker address**: pass the same `--bootstrap-servers` to topic
   manager, producer/simulator, or consumer.
 - **Consumer shows no old events**: use a new `--group-id`; offset reset only
@@ -187,10 +390,8 @@ acknowledgements, JSON decoding, and received IDs.
   never a model input.
 - Post-transaction balances are archival-only and excluded from the prediction
   object.
-- Spark Structured Streaming and Cassandra are deliberately not included in
-  this phase. In Phase 3, Spark can read the Kafka topic and select only
-  `transaction_id` plus the five fields inside `prediction` before invoking
-  the model inference function. Keep archival/evaluation fields out of that
-  model-input projection.
+- Cassandra and the dashboard are deliberately excluded from this phase.
+- The Spark console sink is not durable; a later Cassandra phase should
+  persist predictions and retain a separate path for scoring failures.
 - With three partitions, consumers can process partitions in parallel, but
   there is no total ordering guarantee between partitions.
