@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import threading
@@ -15,7 +16,13 @@ from typing import Any
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from config.settings import BOOTSTRAP_SERVERS, PROJECT_ROOT, TOPIC
+from config.settings import (
+    BOOTSTRAP_SERVERS,
+    PROJECT_ROOT,
+    TOPIC,
+    CassandraSettings,
+)
+from spark.cassandra_writer import ensure_schema, write_predictions
 from spark.inference import (
     InferenceContract,
     XGBOOST_VERSION,
@@ -82,11 +89,15 @@ class BatchReporter:
         self,
         contract: FeatureContract,
         inference_contract: InferenceContract,
+        cassandra_settings: CassandraSettings,
+        model_version: str,
         forbidden_prediction_fields: tuple[str, ...],
         sample_rows: int,
     ) -> None:
         self.contract = contract
         self.inference_contract = inference_contract
+        self.cassandra_settings = cassandra_settings
+        self.model_version = model_version
         self.forbidden_prediction_fields = forbidden_prediction_fields
         self.sample_rows = sample_rows
         self.batch_count = 0
@@ -96,6 +107,7 @@ class BatchReporter:
         self.normal_count = 0
         self.fraud_count = 0
         self.invalid_count = 0
+        self.persisted_count = 0
         self._lock = threading.Lock()
 
     def process(self, batch: DataFrame, batch_id: int) -> None:
@@ -112,6 +124,8 @@ class BatchReporter:
             scored_rows = 0
             normal_rows = 0
             fraud_rows = 0
+            persisted_rows = 0
+            cassandra_write_duration_ms = 0.0
             average_inference_ms = None
 
             if valid_rows:
@@ -153,8 +167,20 @@ class BatchReporter:
                         raise RuntimeError(
                             f"Scored {scored_rows} of {valid_rows} valid transactions"
                         )
+                    write_result = write_predictions(
+                        scored,
+                        batch_id=batch_id,
+                        settings=self.cassandra_settings,
+                        model_version=self.model_version,
+                        expected_count=scored_rows,
+                    )
+                    persisted_rows = write_result.rows_written
+                    cassandra_write_duration_ms = (
+                        write_result.duration_seconds * 1000.0
+                    )
                     print(
-                        f"REAL-TIME FRAUD DETECTION batch={batch_id}",
+                        f"REAL-TIME FRAUD DETECTION batch={batch_id} "
+                        f"persisted={persisted_rows}",
                         flush=True,
                     )
                     scored.select(
@@ -199,6 +225,7 @@ class BatchReporter:
                 "normal_predictions": normal_rows,
                 "fraud_predictions": fraud_rows,
                 "invalid_rows": invalid_rows,
+                "persisted_rows": persisted_rows,
                 "batch_duration_ms": round(duration_seconds * 1000, 3),
                 "input_rows_per_second": round(input_rows / duration_seconds, 3),
                 "processed_rows_per_second": round(scored_rows / duration_seconds, 3),
@@ -211,6 +238,10 @@ class BatchReporter:
                     round(1000.0 / average_inference_ms, 3)
                     if average_inference_ms is not None and average_inference_ms > 0
                     else None
+                ),
+                "cassandra_write_duration_ms": round(
+                    cassandra_write_duration_ms,
+                    3,
                 ),
                 "average_processing_latency_ms": (
                     round(latency, 3) if latency is not None else None
@@ -225,6 +256,7 @@ class BatchReporter:
                 self.normal_count += normal_rows
                 self.fraud_count += fraud_rows
                 self.invalid_count += invalid_rows
+                self.persisted_count += persisted_rows
         finally:
             parsed.unpersist()
 
@@ -238,6 +270,7 @@ class BatchReporter:
                 "normal_predictions": self.normal_count,
                 "fraud_predictions": self.fraud_count,
                 "invalid_rows": self.invalid_count,
+                "persisted_rows": self.persisted_count,
             }
 
 
@@ -308,6 +341,11 @@ def run(args: argparse.Namespace) -> dict[str, int]:
         metadata,
         contract.feature_order,
     )
+    cassandra_settings = CassandraSettings.from_env()
+    ensure_schema(cassandra_settings)
+    model_version = os.getenv("MODEL_VERSION") or (
+        f"{metadata['model_name']}:best-iteration-{inference_contract.best_iteration}"
+    )
     forbidden_fields = tuple(metadata.get("excluded_predictors", ()))
 
     args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -316,6 +354,8 @@ def run(args: argparse.Namespace) -> dict[str, int]:
     reporter = BatchReporter(
         contract,
         inference_contract,
+        cassandra_settings,
+        model_version,
         forbidden_fields,
         args.sample_rows,
     )
@@ -337,6 +377,23 @@ def run(args: argparse.Namespace) -> dict[str, int]:
             .foreachBatch(reporter.process)
             .start()
         )
+        readiness_deadline = time.monotonic() + 120
+        while (
+            query.isActive
+            and query.lastProgress is None
+            and time.monotonic() < readiness_deadline
+        ):
+            time.sleep(0.1)
+        if query.lastProgress is None:
+            query_error = query.exception()
+            if query_error is not None:
+                raise RuntimeError(
+                    f"Structured Streaming query failed before initial progress: "
+                    f"{query_error}"
+                )
+            raise RuntimeError(
+                "Timed out waiting for the first Kafka progress report"
+            )
         print(
             json.dumps(
                 {
@@ -352,6 +409,13 @@ def run(args: argparse.Namespace) -> dict[str, int]:
                     "xgboost_version": XGBOOST_VERSION,
                     "best_iteration": inference_contract.best_iteration,
                     "decision_threshold": inference_contract.decision_threshold,
+                    "model_version": model_version,
+                    "cassandra_endpoint": (
+                        f"{cassandra_settings.host}:{cassandra_settings.port}"
+                    ),
+                    "cassandra_table": (
+                        f"{cassandra_settings.keyspace}.{cassandra_settings.table}"
+                    ),
                     "output_mode": "append",
                     "trigger_interval": args.trigger_interval,
                 }
@@ -394,6 +458,10 @@ def run(args: argparse.Namespace) -> dict[str, int]:
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     args = build_parser().parse_args()
     totals = run(args)
     print(f"STREAMING_TOTALS {json.dumps(totals)}", flush=True)

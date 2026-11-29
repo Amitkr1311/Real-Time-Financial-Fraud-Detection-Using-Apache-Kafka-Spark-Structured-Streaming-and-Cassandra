@@ -7,6 +7,7 @@ import csv
 import heapq
 import json
 import math
+import re
 import tempfile
 import time
 from contextlib import ExitStack
@@ -24,6 +25,9 @@ REQUIRED_COLUMNS = {
     "oldbalanceOrg",
     "oldbalanceDest",
 }
+TRANSACTION_ID_PREFIX_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
 def _positive_float(value: str) -> float:
     parsed = float(value)
     if not math.isfinite(parsed) or parsed <= 0:
@@ -44,6 +48,7 @@ def _parse_row(
     *,
     include_archival: bool,
     include_evaluation_label: bool,
+    transaction_id_prefix: str = "paysim",
 ) -> dict[str, Any]:
     try:
         step = int(row["step"])
@@ -66,7 +71,7 @@ def _parse_row(
             kwargs["is_fraud"] = int(row["isFraud"])
 
         return create_event(
-            transaction_id=f"paysim-{row_number:07d}",
+            transaction_id=f"{transaction_id_prefix}-{row_number:07d}",
             step=step,
             transaction_type=transaction_type,
             amount=amount,
@@ -83,6 +88,7 @@ def _inspect_csv(
     *,
     include_archival: bool,
     include_evaluation_label: bool,
+    transaction_id_prefix: str = "paysim",
 ) -> tuple[bool, int]:
     ordered = True
     previous_step = 0
@@ -104,6 +110,7 @@ def _inspect_csv(
                 row_number,
                 include_archival=include_archival,
                 include_evaluation_label=include_evaluation_label,
+                transaction_id_prefix=transaction_id_prefix,
             )
             step = event["prediction"]["step"]
             if step < previous_step:
@@ -121,6 +128,7 @@ def _iter_source_events(
     *,
     include_archival: bool,
     include_evaluation_label: bool,
+    transaction_id_prefix: str = "paysim",
 ) -> Iterator[tuple[int, dict[str, Any]]]:
     with dataset.open("r", newline="", encoding="utf-8-sig") as source:
         reader = csv.DictReader(source)
@@ -130,6 +138,7 @@ def _iter_source_events(
                 row_number,
                 include_archival=include_archival,
                 include_evaluation_label=include_evaluation_label,
+                transaction_id_prefix=transaction_id_prefix,
             )
 
 
@@ -138,6 +147,7 @@ def _iter_external_sorted(
     *,
     include_archival: bool,
     include_evaluation_label: bool,
+    transaction_id_prefix: str = "paysim",
     chunk_size: int,
 ) -> Iterator[dict[str, Any]]:
     with tempfile.TemporaryDirectory(prefix="paysim-sort-") as temp_dir:
@@ -147,6 +157,7 @@ def _iter_external_sorted(
             dataset,
             include_archival=include_archival,
             include_evaluation_label=include_evaluation_label,
+            transaction_id_prefix=transaction_id_prefix,
         ):
             chunk.append((event["prediction"]["step"], row_number, event))
             if len(chunk) >= chunk_size:
@@ -191,6 +202,7 @@ def iter_events(
     max_transactions: int | None = None,
     include_archival: bool = False,
     include_evaluation_label: bool = False,
+    transaction_id_prefix: str = "paysim",
     sort_chunk_size: int = 100_000,
 ) -> Iterator[dict[str, Any]]:
     """Preflight a CSV, then stream it in stable chronological order."""
@@ -201,6 +213,11 @@ def iter_events(
         raise ValueError("max_transactions must be greater than zero")
     if sort_chunk_size <= 0:
         raise ValueError("sort_chunk_size must be greater than zero")
+    if not TRANSACTION_ID_PREFIX_PATTERN.fullmatch(transaction_id_prefix):
+        raise ValueError(
+            "transaction_id_prefix must start with a letter or digit and contain "
+            "only letters, digits, dot, underscore, or hyphen"
+        )
     if transaction_types and not transaction_types.issubset(TRANSACTION_TYPES):
         raise ValueError(f"unsupported transaction types: {sorted(transaction_types - TRANSACTION_TYPES)}")
 
@@ -208,6 +225,7 @@ def iter_events(
         dataset,
         include_archival=include_archival,
         include_evaluation_label=include_evaluation_label,
+        transaction_id_prefix=transaction_id_prefix,
     )
     source: Iterator[dict[str, Any]]
     if ordered:
@@ -217,6 +235,7 @@ def iter_events(
                 dataset,
                 include_archival=include_archival,
                 include_evaluation_label=include_evaluation_label,
+                transaction_id_prefix=transaction_id_prefix,
             )
         )
     else:
@@ -224,6 +243,7 @@ def iter_events(
             dataset,
             include_archival=include_archival,
             include_evaluation_label=include_evaluation_label,
+            transaction_id_prefix=transaction_id_prefix,
             chunk_size=sort_chunk_size,
         )
 
@@ -287,6 +307,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Add isFraud under evaluation only; never use this mode for model scoring",
     )
     parser.add_argument("--sort-chunk-size", type=_positive_int, default=100_000)
+    parser.add_argument(
+        "--transaction-id-prefix",
+        default="paysim",
+        help="Stable prefix for deterministic source-row transaction IDs",
+    )
     return parser
 
 
@@ -309,6 +334,7 @@ def main() -> None:
             max_transactions=args.max_transactions,
             include_archival=args.include_archival,
             include_evaluation_label=args.include_evaluation_label,
+            transaction_id_prefix=args.transaction_id_prefix,
             sort_chunk_size=args.sort_chunk_size,
         ),
         transactions_per_second=args.transactions_per_second,

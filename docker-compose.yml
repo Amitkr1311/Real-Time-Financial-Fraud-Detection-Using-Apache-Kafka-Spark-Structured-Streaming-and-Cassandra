@@ -35,6 +35,33 @@ services:
       retries: 12
       start_period: 20s
 
+  cassandra:
+    image: cassandra:5.0.4
+    hostname: cassandra
+    container_name: paysim-cassandra
+    restart: unless-stopped
+    ports:
+      - "${CASSANDRA_HOST_PORT:-9042}:9042"
+    environment:
+      CASSANDRA_CLUSTER_NAME: "fraud-detection-local"
+      CASSANDRA_DC: "datacenter1"
+      CASSANDRA_RACK: "rack1"
+      CASSANDRA_ENDPOINT_SNITCH: "GossipingPropertyFileSnitch"
+      MAX_HEAP_SIZE: "${CASSANDRA_MAX_HEAP_SIZE:-512M}"
+      HEAP_NEWSIZE: "${CASSANDRA_HEAP_NEWSIZE:-100M}"
+    volumes:
+      - cassandra_data:/var/lib/cassandra
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "cqlsh 127.0.0.1 9042 -e 'SELECT release_version FROM system.local' >/dev/null 2>&1"
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 90s
+
   spark:
     profiles: ["spark"]
     image: bda-project-spark:4.1.3-xgboost-3.2.0
@@ -43,6 +70,8 @@ services:
       dockerfile: spark/Dockerfile
     depends_on:
       kafka:
+        condition: service_healthy
+      cassandra:
         condition: service_healthy
     working_dir: /opt/project
     entrypoint: ["/opt/spark/bin/spark-submit"]
@@ -61,9 +90,21 @@ services:
       CHECKPOINT_LOCATION: "/opt/project/checkpoints/financial-transactions"
       MODEL_METADATA_PATH: "/opt/project/model_metadata.json"
       MODEL_PATH: "/opt/project/xgboost_fraud_model.json"
+      CASSANDRA_HOST: "cassandra"
+      CASSANDRA_PORT: "9042"
+      CASSANDRA_KEYSPACE: "${CASSANDRA_KEYSPACE:-fraud_detection}"
+      CASSANDRA_TABLE: "${CASSANDRA_TABLE:-fraud_predictions}"
+      CASSANDRA_CONNECT_TIMEOUT_SECONDS: "${CASSANDRA_CONNECT_TIMEOUT_SECONDS:-5}"
+      CASSANDRA_REQUEST_TIMEOUT_SECONDS: "${CASSANDRA_REQUEST_TIMEOUT_SECONDS:-10}"
+      CASSANDRA_CONNECT_RETRIES: "${CASSANDRA_CONNECT_RETRIES:-8}"
+      CASSANDRA_RETRY_DELAY_SECONDS: "${CASSANDRA_RETRY_DELAY_SECONDS:-2}"
+      CASSANDRA_USERNAME: "${CASSANDRA_USERNAME:-}"
+      CASSANDRA_PASSWORD: "${CASSANDRA_PASSWORD:-}"
+      MODEL_VERSION: "${MODEL_VERSION:-}"
       PYTHONPATH: "/opt/project"
     volumes:
       - ./spark:/opt/project/spark:ro
+      - ./cassandra:/opt/project/cassandra:ro
       - ./config:/opt/project/config:ro
       - ./simulator:/opt/project/simulator:ro
       - ./tests:/opt/project/tests:ro
@@ -73,3 +114,4 @@ services:
 
 volumes:
   kafka_data:
+  cassandra_data:

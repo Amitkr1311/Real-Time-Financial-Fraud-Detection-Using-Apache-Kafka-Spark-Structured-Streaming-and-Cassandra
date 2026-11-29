@@ -3,7 +3,8 @@
 This project replays the supplied synthetic PaySim CSV into Kafka and consumes
 it with Apache Spark Structured Streaming. The current pipeline validates and
 cleans transaction events, creates the Model B features, and scores them with
-the existing XGBoost model. It does not retrain or modify that model.
+the existing XGBoost model, then stores scored predictions in Apache
+Cassandra. It does not retrain or modify that model.
 
 ## Architecture
 
@@ -12,7 +13,8 @@ paysim.csv -> Python simulator -> Kafka -> financial-transactions
                                             -> Spark Structured Streaming
                                             -> validation and Model B features
                                             -> XGBoost fraud probability/class
-                                            -> prediction console output
+                                            -> Cassandra prediction records
+                                            -> batch metrics and sample output
 ```
 
 - **Broker**: the Kafka server that accepts and stores events.
@@ -115,6 +117,7 @@ Useful options:
 | `--max-transactions` | unlimited | Stop after this many matching transactions |
 | `--start-step` | 1 | Ignore earlier simulation steps |
 | `--types` | all | Comma-separated types, e.g. `TRANSFER,CASH_OUT` |
+| `--transaction-id-prefix` | `paysim` | Prefix deterministic source-row IDs, useful for isolated test runs |
 | `--replay-speed` | 1 | Multiply the configured rate; 2 means twice as fast |
 | `--include-archival` | off | Include available new balances under `archival` |
 | `--include-evaluation-label` | off | Include `isFraud` under `evaluation` only |
@@ -253,7 +256,9 @@ probability, threshold-based class, `high`/`low` risk category,
 Invalid input records are reported separately. A model or scoring exception
 is logged with the affected transaction IDs and fails the current Spark
 micro-batch; it is not replaced with a fabricated probability. Since the sink
-is the console, this phase does not provide a durable dead-letter store.
+is Cassandra, successful predictions remain available after service restarts.
+Invalid input remains separately logged; this phase does not provide a durable
+dead-letter store.
 
 The output class is `1` when the probability is greater than or equal to the
 saved threshold and `0` otherwise. The `high`/`low` labels are threshold-based
@@ -353,10 +358,178 @@ latency (time from Kafka's record timestamp to the batch processing time).
 These measurements are local and are not end-to-end fraud detection latency.
 
 Kafka source offsets are tracked in Spark's checkpoint, not committed through
-the Kafka consumer group API. Replaying a failed/uncommitted batch can cause
-repeated console output; the console sink is not transactional. The current
-phase does not deduplicate records. `transaction_id` is available for a future
-idempotent sink/deduplication strategy.
+the Kafka consumer group API. Cassandra persists predictions with deterministic
+transaction IDs as primary keys; see the Phase 5 section for the write,
+checkpoint, and recovery guarantees.
+
+## Phase 5: Cassandra prediction storage
+
+### Storage design and compatibility
+
+Spark keeps the Phase 4 runtime unchanged: Spark 4.1.3, Scala 2.13.17,
+Java 21.0.11, and Python 3.10.12 inside the Spark image. The Apache Cassandra
+Spark Connector compatibility table currently lists Spark only through 3.5,
+so this project uses the Cassandra Python driver 3.29.2 instead of assuming
+connector compatibility or downgrading Spark.
+
+The Spark app retains the deterministic simulator `transaction_id` as the
+Cassandra table's sole primary key. The `fraud_detection` keyspace uses
+`SimpleStrategy` with replication factor one for local development only. The
+`fraud_predictions` table contains transaction ID, step, transaction type,
+amount, fraud probability, predicted class, risk category, decision
+threshold, processing timestamp, and model version. It deliberately excludes
+customer IDs, evaluation labels, and post-transaction balances. The CQL schema
+is in [cassandra/schema.cql](./cassandra/schema.cql); `CREATE ... IF NOT EXISTS`
+statements are applied by the Spark application before its streaming query
+starts.
+
+The primary key supports a direct transaction lookup:
+
+```sql
+SELECT transaction_id, step, transaction_type, amount, fraud_probability,
+       predicted_class, risk_category, decision_threshold,
+       processing_timestamp, model_version
+FROM fraud_detection.fraud_predictions
+WHERE transaction_id = 'paysim-0000001';
+```
+
+Inspect the returned `predicted_class` (`1` is fraud) and `risk_category`
+(`high`/`low`). This primary-key-oriented table does not support efficient
+arbitrary fraud searches or global counts. Do not use `ALLOW FILTERING` as a
+dashboard query pattern. A future fraud-list or time-range view needs an
+explicitly designed table and partition key.
+
+### Start, inspect, query, and preserve Cassandra
+
+Copy [`.env.example`](./.env.example) to `.env` if you want to adjust the
+documented defaults, then start the broker and database:
+
+```powershell
+docker compose up -d kafka cassandra
+docker compose ps --all
+docker compose logs --tail 100 cassandra
+```
+
+Compose reports Cassandra as healthy only after `cqlsh` can query
+`system.local`. The service is `cassandra` on the Compose network and host
+port `9042`; Spark connects to `cassandra:9042`, while host tools use
+`localhost:9042`. Readiness is retried at application startup as well. Connect
+interactively with:
+
+```powershell
+docker exec -it paysim-cassandra cqlsh
+```
+
+Once Spark has initialized the schema, use CQLSH:
+
+```sql
+DESCRIBE KEYSPACE fraud_detection;
+SELECT transaction_id, fraud_probability, predicted_class, risk_category
+FROM fraud_detection.fraud_predictions
+WHERE transaction_id = 'paysim-0000001';
+```
+
+Start or stop Cassandra without deleting its named volume:
+
+```powershell
+docker compose stop cassandra
+docker compose start cassandra
+docker compose ps --all
+```
+
+The `cassandra_data` volume holds the database files. Do not use
+`docker compose down -v` if you need to retain predictions.
+
+### Run the Phase 5 pipeline
+
+Create the topic if needed and start Spark with its existing checkpoint:
+
+```powershell
+python -m kafka.topic_manager
+docker compose --profile spark up -d --build spark
+docker compose logs -f spark
+```
+
+The Spark service still uses `checkpoints/financial-transactions`; keep that
+directory stable when resuming the Phase 4 query. Start the simulator in a
+second terminal:
+
+```powershell
+python -m simulator.transaction_simulator --dataset .\paysim.csv --transactions-per-second 100 --max-transactions 1000
+```
+
+For each non-empty scored batch, `foreachBatch` validates the prediction
+columns, then writes through Spark `foreachPartition`. Each partition opens
+one Cassandra session, prepares one insert, and keeps at most 128 requests in
+flight; records are not collected on the Spark driver and connections are not
+opened per transaction. Empty batches are skipped. The persisted
+`model_version` defaults to the metadata model name plus saved best iteration;
+set `MODEL_VERSION` only when intentionally overriding that identifier.
+
+### Duplicate handling and recovery
+
+The producer uses Kafka idempotence and `acks=all` for its publish
+acknowledgements. Spark tracks Kafka source offsets in its checkpoint, not a
+Kafka consumer-group commit. Cassandra uses deterministic transaction IDs as
+primary keys, so a retried insert is an upsert to the same logical row rather
+than a second row. A retry can refresh the `processing_timestamp`.
+
+These are separate mechanisms, not a distributed exactly-once transaction:
+Kafka delivery, Spark checkpoint progress, and Cassandra writes do not commit
+atomically. If a batch fails after some writes, the Spark query fails visibly
+with its batch ID and transaction ID. Cassandra writes already accepted remain
+durable; the checkpoint does not commit the failed batch. Restore Cassandra
+and restart Spark with the same checkpoint to replay it. Deterministic
+primary-key upserts make that replay duplicate-safe. Do not delete the
+checkpoint to recover.
+
+Invalid Kafka records retain Phase 4 invalid-record logging and are never
+persisted as valid predictions. No separate dead-letter store is added in this
+phase. Local authentication is disabled by default; if enabling it, provide
+both `CASSANDRA_USERNAME` and `CASSANDRA_PASSWORD` through environment
+configuration, not source code.
+
+### Phase 5 tests
+
+Run all host unit tests:
+
+```powershell
+python -m pytest -q
+```
+
+Run the real Cassandra CQL integration test in the Spark image, which has the
+Python driver installed:
+
+```powershell
+docker compose --profile spark run --rm --entrypoint python3 spark /opt/project/tests/integration/test_cassandra_integration.py
+```
+
+Run the Spark DataFrame-to-Cassandra integration test inside the Spark image:
+
+```powershell
+docker compose --profile spark run --rm -e RUN_SPARK_CASSANDRA_INTEGRATION=1 spark --master "local[2]" /opt/project/tests/integration/test_spark_cassandra.py
+```
+
+For a controlled Kafka → Spark → XGBoost → Cassandra run, including duplicate
+IDs, invalid input, prediction parity, and a second Spark process resuming the
+same isolated checkpoint:
+
+```powershell
+$env:RUN_PHASE5_E2E = "1"
+python -m pytest -q -s tests\integration\test_phase5_end_to_end.py
+Remove-Item Env:RUN_PHASE5_E2E
+```
+
+The end-to-end test builds/starts required Compose services, uses unique
+controlled IDs, verifies producer acknowledgements and Spark batch metrics,
+and queries each expected Cassandra row by primary key. Its test checkpoint
+uses a separate ignored directory and does not replace the Phase 4 checkpoint.
+Performance output from a small controlled run is a functional measurement,
+not a capacity benchmark. Producer rate, Spark rates, per-record inference,
+Cassandra write duration, and total batch duration are reported separately.
+
+The environment-specific executed results and explicit NOT RUN items are in
+[cassandra_verification_report.md](./cassandra_verification_report.md).
 
 ## Troubleshooting
 
@@ -369,9 +542,9 @@ idempotent sink/deduplication strategy.
 - **Spark reports missing model or XGBoost**: rebuild the custom service image
   with `docker compose --profile spark build spark`; confirm the root-level
   model and metadata artifacts exist and are mounted read-only.
-- **A scoring batch fails**: inspect Spark logs for the transaction IDs and
-  XGBoost exception. The failed batch is not converted into normal predictions;
-  fix the cause before restarting with the same checkpoint.
+- **A scoring or Cassandra write batch fails**: inspect Spark logs for the
+  batch ID and transaction ID. The failed batch is not converted into normal
+  predictions; restore the dependency, then restart with the same checkpoint.
 - **Wrong broker address**: pass the same `--bootstrap-servers` to topic
   manager, producer/simulator, or consumer.
 - **Consumer shows no old events**: use a new `--group-id`; offset reset only
@@ -390,8 +563,11 @@ idempotent sink/deduplication strategy.
   never a model input.
 - Post-transaction balances are archival-only and excluded from the prediction
   object.
-- Cassandra and the dashboard are deliberately excluded from this phase.
-- The Spark console sink is not durable; a later Cassandra phase should
-  persist predictions and retain a separate path for scoring failures.
+- Cassandra is a single-node local service with replication factor one; it
+  does not provide production fault tolerance or multi-node verification.
+- No dashboard is included in Phase 5. Fraud-list and time-range dashboard
+  queries require a separately designed Cassandra access pattern.
+- A separate dead-letter store is not included; invalid records remain visible
+  in Spark logs only.
 - With three partitions, consumers can process partitions in parallel, but
   there is no total ordering guarantee between partitions.

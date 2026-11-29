@@ -56,6 +56,26 @@ def test_sorts_by_step_stably_and_uses_source_row_ids(tmp_path):
     ]
 
 
+def test_custom_transaction_id_prefix_remains_deterministic(tmp_path):
+    dataset = tmp_path / "prefixed.csv"
+    write_dataset(dataset, [row(1), row(2)])
+
+    events = list(iter_events(dataset, transaction_id_prefix="integration-run-7"))
+
+    assert [event["transaction_id"] for event in events] == [
+        "integration-run-7-0000001",
+        "integration-run-7-0000002",
+    ]
+
+
+def test_invalid_transaction_id_prefix_is_rejected(tmp_path):
+    dataset = tmp_path / "invalid-prefix.csv"
+    write_dataset(dataset, [row(1)])
+
+    with pytest.raises(ValueError, match="transaction_id_prefix"):
+        list(iter_events(dataset, transaction_id_prefix="../invalid"))
+
+
 def test_filters_start_step_type_and_max_count(tmp_path):
     dataset = tmp_path / "ordered.csv"
     write_dataset(dataset, [row(1), row(2, "TRANSFER"), row(3), row(4, "TRANSFER")])
