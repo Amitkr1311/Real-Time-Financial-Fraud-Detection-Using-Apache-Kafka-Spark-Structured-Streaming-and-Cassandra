@@ -531,6 +531,143 @@ Cassandra write duration, and total batch duration are reported separately.
 The environment-specific executed results and explicit NOT RUN items are in
 [cassandra_verification_report.md](./cassandra_verification_report.md).
 
+## Phase 6: Streamlit fraud monitoring dashboard
+
+### Data flow and Cassandra query tables
+
+The dashboard is a separate Streamlit service. It reads Cassandra only; it
+does not consume Kafka, score transactions, or alter the saved XGBoost
+threshold. The original `fraud_detection.fraud_predictions` table and its
+transaction-ID primary-key lookup remain the source for exact investigations.
+The Spark prediction writer additionally populates:
+
+- `dashboard_predictions_by_hour`: all predictions for recent date/hour views.
+- `fraud_alerts_by_hour`: predicted-fraud rows only, for the recent-alert panel.
+
+Both dashboard tables use `(processing_date, hour_bucket)` as a composite
+partition key and `processing_timestamp DESC, transaction_id ASC` as clustering
+columns. Each query supplies one exact date/hour partition and a `LIMIT`;
+queries do not scan the transaction lookup table or use `ALLOW FILTERING`.
+Dashboard records expire after 30 days using Cassandra table TTL, while the
+original transaction lookup table is unchanged. The table layout is intended
+for this project's local monitoring workload, not an unbounded production
+traffic guarantee.
+
+The writer checks the existing transaction-ID row before dashboard writes and
+reuses its first stored processing timestamp on replay. That keeps a repeated
+transaction in the same dashboard date/hour partition and prevents a timestamp
+refresh from creating another dashboard row. Kafka uses the transaction ID as
+its message key, so repeats are routed to the same Kafka partition and Spark
+writer partition. The original prediction table is still updated by
+transaction-ID upsert. These writes are not a distributed transaction.
+
+The dashboard queries a selected range of at most two dates (up to 48 hourly
+partitions), with at most 200 prediction rows per partition and 100 alert rows
+per partition. The UI displays at most 1,000 deduplicated prediction rows.
+Prediction, risk, and transaction-type filters are applied to that bounded
+result set because those fields are not Cassandra partition keys. KPI labels
+and charts describe the records loaded for the selected range and filters,
+not global table totals.
+
+### Start the complete demonstration
+
+Copy `.env.example` to `.env` if you want to configure ports, Cassandra
+timeouts, dashboard refresh, or credentials. Start Kafka, Cassandra, and the
+dashboard:
+
+```powershell
+docker compose up -d --build kafka cassandra dashboard
+docker compose ps
+docker compose logs --tail 100 dashboard
+```
+
+Create the Kafka topic and start the existing Spark query (the dashboard
+tables are initialized idempotently as part of the Cassandra schema setup):
+
+```powershell
+python -m kafka.topic_manager
+docker compose --profile spark up -d --build spark
+docker compose logs -f spark
+```
+
+Start the PaySim simulator in another terminal. Change the dataset/count as
+needed for a short demonstration; do not assume any specific row is predicted
+as fraud before reading the model output:
+
+```powershell
+python -m simulator.transaction_simulator --dataset .\paysim.csv --transactions-per-second 10 --max-transactions 100
+```
+
+Open [http://localhost:8501](http://localhost:8501). The dashboard polls
+Cassandra approximately every five seconds by default; this is near-real-time
+polling, not a WebSocket or browser-pushed stream. Manual refresh and a
+refresh-interval control are available in the sidebar. Dashboard and Spark
+both connect to Cassandra on the Compose network as `cassandra:9042`; host
+tools use `localhost:9042`.
+
+### Dashboard usage and local launch
+
+The sidebar supports date range, predicted class, risk category, transaction
+type, auto-refresh, refresh interval, Cassandra status, and a manual refresh.
+Overview KPIs distinguish **Predicted Fraud** from **Predicted Normal** and
+report fraud probability/risk category from the stored model output. A
+prediction is not a ground-truth label or confirmation of criminal fraud.
+Charts use only actual bounded Cassandra query results. The alerts table is
+read from the fraud-only Cassandra table; select an alert to inspect its
+stored details. Transaction explorer uses an exact lookup on
+`fraud_predictions.transaction_id`; an unknown ID produces a friendly empty
+result.
+
+For host execution, install the separate dashboard dependencies and point the
+process at the host-mapped Cassandra port:
+
+```powershell
+python -m pip install -r dashboard\requirements.txt
+$env:CASSANDRA_HOST = "localhost"
+$env:CASSANDRA_PORT = "9042"
+python -m streamlit run dashboard\app.py
+```
+
+In CQLSH, query a specific hourly partition with an explicit bounded limit:
+
+```sql
+SELECT transaction_id, processing_timestamp, transaction_type, amount,
+       fraud_probability, predicted_class, risk_category
+FROM fraud_detection.dashboard_predictions_by_hour
+WHERE processing_date = '2026-11-30' AND hour_bucket = 12
+LIMIT 200;
+
+SELECT transaction_id, processing_timestamp, amount, fraud_probability,
+       predicted_class, risk_category
+FROM fraud_detection.fraud_alerts_by_hour
+WHERE processing_date = '2026-11-30' AND hour_bucket = 12
+LIMIT 100;
+```
+
+For exact transaction investigation, continue to use:
+
+```sql
+SELECT transaction_id, step, transaction_type, amount, fraud_probability,
+       predicted_class, risk_category, decision_threshold,
+       processing_timestamp, model_version
+FROM fraud_detection.fraud_predictions
+WHERE transaction_id = 'paysim-0000001';
+```
+
+The dashboard caches only its Cassandra connection, not result sets; each
+refresh can see newly persisted predictions. A Cassandra/query error is logged
+by the dashboard and shown as a concise connection warning. The last successful
+view is retained in the current Streamlit session when filters match. Cassandra
+uses the local single-node, replication-factor-one setup from Phase 5. Query
+latency and refresh duration are shown as local observations, not production
+scalability claims.
+
+### Phase 6 verification
+
+See [dashboard_verification_report.md](./dashboard_verification_report.md) for
+the actual environment versions, executed unit/integration checks, E2E counts,
+measured query timings, and untested limitations.
+
 ## Troubleshooting
 
 - **Broker connection refused**: check `docker compose ps` and

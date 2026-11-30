@@ -29,7 +29,8 @@ def _record(**overrides):
 
 def test_cassandra_schema_has_only_prediction_fields_and_transaction_lookup_key():
     settings = CassandraSettings()
-    keyspace_statement, table_statement = _schema_statements(settings)
+    statements = _schema_statements(settings)
+    keyspace_statement, table_statement = statements[:2]
 
     assert "CREATE KEYSPACE IF NOT EXISTS fraud_detection" in keyspace_statement
     assert "'class': 'SimpleStrategy'" in keyspace_statement
@@ -62,6 +63,16 @@ def test_cassandra_schema_has_only_prediction_fields_and_transaction_lookup_key(
         "processing_timestamp",
         "model_version",
     )
+    assert len(statements) == 4
+    dashboard_table = statements[2]
+    alert_table = statements[3]
+    for statement, table in (
+        (dashboard_table, "dashboard_predictions_by_hour"),
+        (alert_table, "fraud_alerts_by_hour"),
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS fraud_detection.{table}" in statement
+        assert "PRIMARY KEY ((processing_date, hour_bucket), processing_timestamp, transaction_id)" in statement
+        assert "CLUSTERING ORDER BY (processing_timestamp DESC, transaction_id ASC)" in statement
 
 
 def test_prediction_conversion_preserves_id_risk_threshold_timestamp_and_types():

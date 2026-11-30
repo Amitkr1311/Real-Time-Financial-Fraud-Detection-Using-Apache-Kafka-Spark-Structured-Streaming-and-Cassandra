@@ -46,6 +46,8 @@ CASSANDRA_COLUMNS = (
     "model_version",
 )
 _IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+
+
 @dataclass(frozen=True)
 class CassandraWriteResult:
     rows_written: int
@@ -82,27 +84,47 @@ def _create_cluster(settings: CassandraSettings):
     )
 
 
-def _schema_statements(settings: CassandraSettings) -> tuple[str, str]:
+def _schema_statements(settings: CassandraSettings) -> tuple[str, ...]:
     table = _qualified_table(settings)
-    schema_path = Path(__file__).resolve().parents[1] / "cassandra" / "schema.cql"
-    schema = schema_path.read_text(encoding="utf-8")
-    schema = schema.replace(
-        "CREATE KEYSPACE IF NOT EXISTS fraud_detection",
-        f"CREATE KEYSPACE IF NOT EXISTS {settings.keyspace}",
-    ).replace("fraud_detection.fraud_predictions", table)
-    statements = tuple(
-        statement.strip()
-        for statement in schema.split(";")
-        if statement.strip()
+    dashboard_table = _validate_identifier(
+        settings.dashboard_table,
+        "CASSANDRA_DASHBOARD_TABLE",
     )
-    if len(statements) != 2:
-        raise ValueError(f"Expected two Cassandra schema statements in {schema_path}")
-    return statements
+    alerts_table = _validate_identifier(
+        settings.alerts_table,
+        "CASSANDRA_ALERTS_TABLE",
+    )
+    schema_dir = Path(__file__).resolve().parents[1] / "cassandra"
+    statements: list[str] = []
+    for schema_path in (schema_dir / "schema.cql", schema_dir / "dashboard_schema.cql"):
+        schema = schema_path.read_text(encoding="utf-8")
+        schema = schema.replace(
+            "CREATE KEYSPACE IF NOT EXISTS fraud_detection",
+            f"CREATE KEYSPACE IF NOT EXISTS {settings.keyspace}",
+        )
+        schema = schema.replace("fraud_detection.fraud_predictions", table)
+        schema = schema.replace(
+            "fraud_detection.dashboard_predictions_by_hour",
+            f"{settings.keyspace}.{dashboard_table}",
+        )
+        schema = schema.replace(
+            "fraud_detection.fraud_alerts_by_hour",
+            f"{settings.keyspace}.{alerts_table}",
+        )
+        schema = schema.replace("fraud_detection.", f"{settings.keyspace}.")
+        statements.extend(
+            statement.strip()
+            for statement in schema.split(";")
+            if statement.strip()
+        )
+    if len(statements) != 4:
+        raise ValueError(f"Expected four Cassandra schema statements in {schema_dir}")
+    return tuple(statements)
 
 
 def ensure_schema(settings: CassandraSettings) -> None:
     """Wait for Cassandra and create the local keyspace/table idempotently."""
-    keyspace_statement, table_statement = _schema_statements(settings)
+    statements = _schema_statements(settings)
     last_error: Exception | None = None
     cluster = None
     session = None
@@ -140,12 +162,11 @@ def ensure_schema(settings: CassandraSettings) -> None:
     if session is None or cluster is None:
         raise RuntimeError("Cassandra readiness failed") from last_error
     try:
-        session.execute(keyspace_statement)
-        session.execute(table_statement)
+        for statement in statements:
+            session.execute(statement)
         LOGGER.info(
-            "Cassandra schema ready: %s.%s",
+            "Cassandra prediction and dashboard schemas ready in %s",
             settings.keyspace,
-            settings.table,
         )
     except Exception as error:
         LOGGER.exception(
@@ -323,7 +344,35 @@ def _write_partition(
             f"({', '.join(CASSANDRA_COLUMNS)}) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
+        existing_timestamp_statement = session.prepare(
+            f"SELECT processing_timestamp FROM {_qualified_table(settings)} "
+            "WHERE transaction_id = ?"
+        )
+        dashboard_columns = (
+            "processing_date",
+            "hour_bucket",
+            *CASSANDRA_COLUMNS,
+        )
+        dashboard_table = _validate_identifier(
+            settings.dashboard_table,
+            "CASSANDRA_DASHBOARD_TABLE",
+        )
+        alerts_table = _validate_identifier(
+            settings.alerts_table,
+            "CASSANDRA_ALERTS_TABLE",
+        )
+        dashboard_statement = session.prepare(
+            f"INSERT INTO {settings.keyspace}.{dashboard_table} "
+            f"({', '.join(dashboard_columns)}) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        fraud_alert_statement = session.prepare(
+            f"INSERT INTO {settings.keyspace}.{alerts_table} "
+            f"({', '.join(dashboard_columns)}) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
         pending: list[tuple[Any, str]] = []
+        canonical_timestamps: dict[str, datetime] = {}
 
         def finish_oldest() -> None:
             future, transaction_id = pending.pop(0)
@@ -342,19 +391,58 @@ def _write_partition(
 
         for row in rows:
             values = prediction_values(row, model_version)
+            transaction_id = values[0]
+            canonical_timestamp = canonical_timestamps.get(transaction_id)
+            if canonical_timestamp is None:
+                existing = session.execute(
+                    existing_timestamp_statement,
+                    (transaction_id,),
+                ).one()
+                canonical_timestamp = (
+                    existing.processing_timestamp
+                    if existing is not None
+                    else values[8]
+                )
+                canonical_timestamps[transaction_id] = canonical_timestamp
+            values = (*values[:8], canonical_timestamp, values[9])
+            dashboard_values = (
+                canonical_timestamp.date(),
+                canonical_timestamp.hour,
+                *values,
+            )
             try:
-                future = session.execute_async(statement, values)
+                pending.append(
+                    (session.execute_async(statement, values), transaction_id)
+                )
+                pending.append(
+                    (
+                        session.execute_async(
+                            dashboard_statement,
+                            dashboard_values,
+                        ),
+                        transaction_id,
+                    )
+                )
+                if values[5] == 1:
+                    pending.append(
+                        (
+                            session.execute_async(
+                                fraud_alert_statement,
+                                dashboard_values,
+                            ),
+                            transaction_id,
+                        )
+                    )
             except Exception as error:
                 LOGGER.exception(
                     "Could not submit Cassandra write for batch_id=%d transaction_id=%s",
                     batch_id,
-                    values[0],
+                    transaction_id,
                 )
                 raise RuntimeError(
                     f"Could not submit Cassandra write for batch_id={batch_id}, "
-                    f"transaction_id={values[0]}"
+                    f"transaction_id={transaction_id}"
                 ) from error
-            pending.append((future, values[0]))
             if len(pending) >= MAX_IN_FLIGHT_WRITES_PER_PARTITION:
                 finish_oldest()
         while pending:

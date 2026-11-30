@@ -22,6 +22,8 @@ class CassandraSettings:
     port: int = 9042
     keyspace: str = "fraud_detection"
     table: str = "fraud_predictions"
+    dashboard_table: str = "dashboard_predictions_by_hour"
+    alerts_table: str = "fraud_alerts_by_hour"
     connect_timeout_seconds: float = 5.0
     request_timeout_seconds: float = 10.0
     connect_retries: int = 8
@@ -36,6 +38,14 @@ class CassandraSettings:
             port=int(os.getenv("CASSANDRA_PORT", "9042")),
             keyspace=os.getenv("CASSANDRA_KEYSPACE", "fraud_detection"),
             table=os.getenv("CASSANDRA_TABLE", "fraud_predictions"),
+            dashboard_table=os.getenv(
+                "CASSANDRA_DASHBOARD_TABLE",
+                "dashboard_predictions_by_hour",
+            ),
+            alerts_table=os.getenv(
+                "CASSANDRA_ALERTS_TABLE",
+                "fraud_alerts_by_hour",
+            ),
             connect_timeout_seconds=float(
                 os.getenv("CASSANDRA_CONNECT_TIMEOUT_SECONDS", "5")
             ),

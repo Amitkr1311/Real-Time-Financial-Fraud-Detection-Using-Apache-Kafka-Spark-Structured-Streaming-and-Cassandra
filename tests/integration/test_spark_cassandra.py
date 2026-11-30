@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime
 
 from config.settings import CassandraSettings
+from dashboard.database import fetch_by_hour
 from spark.cassandra_writer import (
     _create_cluster,
     _validate_prediction_schema,
@@ -159,6 +160,69 @@ def main() -> None:
         cluster = _create_cluster(settings)
         session = cluster.connect(settings.keyspace)
         try:
+            dashboard_result = fetch_by_hour(
+                session,
+                keyspace=settings.keyspace,
+                table=settings.dashboard_table,
+                start_date=timestamp.date(),
+                end_date=timestamp.date(),
+                limit_per_hour=10,
+            )
+            dashboard_by_id = {
+                row["transaction_id"]: row for row in dashboard_result.rows
+            }
+            assert dashboard_result.partitions_queried == 24
+            assert set(ids).issubset(dashboard_by_id)
+            assert dashboard_by_id[ids[0]]["predicted_class"] == 1
+            assert dashboard_by_id[ids[1]]["predicted_class"] == 0
+
+            alerts_result = fetch_by_hour(
+                session,
+                keyspace=settings.keyspace,
+                table=settings.alerts_table,
+                start_date=timestamp.date(),
+                end_date=timestamp.date(),
+                limit_per_hour=10,
+            )
+            alert_ids = {row["transaction_id"] for row in alerts_result.rows}
+            assert ids[0] in alert_ids
+            assert ids[1] not in alert_ids
+
+            dashboard_query = (
+                "SELECT transaction_id, predicted_class, processing_timestamp "
+                "FROM dashboard_predictions_by_hour "
+                "WHERE processing_date = %s AND hour_bucket = %s"
+            )
+            dashboard_rows = list(
+                session.execute(
+                    dashboard_query,
+                    (timestamp.date(), timestamp.hour),
+                )
+            )
+            dashboard_ids = [row.transaction_id for row in dashboard_rows]
+            assert dashboard_ids.count(ids[0]) == 1
+            assert dashboard_ids.count(ids[1]) == 1
+            assert len(
+                list(
+                    session.execute(
+                        dashboard_query + " LIMIT 1",
+                        (timestamp.date(), timestamp.hour),
+                    )
+                )
+            ) == 1
+
+            alert_rows = list(
+                session.execute(
+                    "SELECT transaction_id, predicted_class, risk_category "
+                    "FROM fraud_alerts_by_hour "
+                    "WHERE processing_date = %s AND hour_bucket = %s",
+                    (timestamp.date(), timestamp.hour),
+                )
+            )
+            assert [row.transaction_id for row in alert_rows].count(ids[0]) == 1
+            assert ids[1] not in [row.transaction_id for row in alert_rows]
+            assert all(row.predicted_class == 1 for row in alert_rows)
+
             query = (
                 "SELECT transaction_id, step, amount, fraud_probability, "
                 "predicted_class, risk_category, decision_threshold, "
@@ -179,7 +243,10 @@ def main() -> None:
                 assert row.model_version == "spark-integration-model"
             print(
                 "SPARK_CASSANDRA_INTEGRATION "
-                f"stored={len(ids)} duplicate_upsert=one_logical_row empty_batch=skipped"
+                f"stored={len(ids)} duplicate_upsert=one_logical_row "
+                "dashboard_hour_query=PASS fraud_alert_partition=PASS "
+                "dashboard_filter_query=PASS "
+                "query_limit=PASS exact_lookup=PASS empty_batch=skipped"
             )
         finally:
             session.shutdown()
